@@ -1,7 +1,11 @@
+############################################
+# Foundation (Network + SAs + PubSub)
+############################################
+
 resource "google_compute_network" "vpc_network" {
-  name                          = var.vpc_name
-  auto_create_subnetworks       = false
-  routing_mode                  = var.routing_mode
+  name                            = var.vpc_name
+  auto_create_subnetworks         = false
+  routing_mode                    = var.routing_mode
   delete_default_routes_on_create = true
 }
 
@@ -28,42 +32,40 @@ resource "google_compute_route" "webapp_route" {
   next_hop_gateway = "default-internet-gateway"
 }
 
-# Service Account for VM
+# Service Account for VM (runtime identity)
 resource "google_service_account" "webapp_service_account" {
   account_id   = var.service_account_id
   display_name = var.service_account_display_name
 }
 
-# IAM Roles Binding to Service Account
-resource "google_project_iam_member" "logging_admin" {
+# IAM roles (keep minimal for Step 1)
+# NOTE: Use logWriter/metricWriter instead of logging.admin in most setups.
+resource "google_project_iam_member" "runtime_logging" {
   project = var.project_id
-  role    = "roles/logging.admin"
+  role    = "roles/logging.logWriter"
   member  = "serviceAccount:${google_service_account.webapp_service_account.email}"
 }
 
-resource "google_project_iam_member" "monitoring_metric_writer" {
+resource "google_project_iam_member" "runtime_metrics" {
   project = var.project_id
   role    = "roles/monitoring.metricWriter"
   member  = "serviceAccount:${google_service_account.webapp_service_account.email}"
 }
 
-resource "google_project_iam_member" "storage_viewer" {
+# Your app publishes to Pub/Sub topic (email verification)
+resource "google_project_iam_member" "runtime_pubsub_publisher" {
   project = var.project_id
-  role    = "roles/storage.objectViewer"
+  role    = "roles/pubsub.publisher"
   member  = "serviceAccount:${google_service_account.webapp_service_account.email}"
 }
 
-resource "google_project_iam_member" "image_readonly" {
-  project = var.custom_image_project_id
-  role    = "roles/compute.imageUser"
-  member  = "serviceAccount:${google_service_account.webapp_service_account.email}"
-}
-
+# Pub/Sub Topic
 resource "google_pubsub_topic" "verify_email_topic" {
-  name     = var.pubsub_topic_name
-  project  = var.project_id
+  name    = var.pubsub_topic_name
+  project = var.project_id
 }
 
+# Publisher SA (if you still want a separate identity for publishing)
 resource "google_service_account" "publisher_service_account" {
   account_id   = "publisher-service-account"
   display_name = "Publisher Service Account"
@@ -76,119 +78,145 @@ resource "google_project_iam_member" "pubsub_publisher_iam" {
   member  = "serviceAccount:${google_service_account.publisher_service_account.email}"
 }
 
+############################################
+#  Private Service Access (Cloud SQL)
+############################################
 
-# Enable Service Networking API
+# Enable Service Networking API (needed for private services peering)
 resource "google_project_service" "service_networking" {
-  service = "servicenetworking.googleapis.com"
+  project            = var.project_id
+  service            = "servicenetworking.googleapis.com"
   disable_on_destroy = false
 }
 
-# Reserve IP range for Cloud SQL
+# Reserve IP range used by Google-managed services (Cloud SQL private IP)
 resource "google_compute_global_address" "private_services_access" {
   name          = "cloudsql-private-services-access"
+  project       = var.project_id
   purpose       = "VPC_PEERING"
   address_type  = "INTERNAL"
   prefix_length = 24
   network       = google_compute_network.vpc_network.id
 }
 
-# Create Private Connection for Cloud SQL
+# Create the peering connection between your VPC and Google services
 resource "google_service_networking_connection" "private_vpc_connection" {
   network                 = google_compute_network.vpc_network.id
   service                 = "servicenetworking.googleapis.com"
   reserved_peering_ranges = [google_compute_global_address.private_services_access.name]
-  depends_on              = [google_project_service.service_networking]
+
+  depends_on = [google_project_service.service_networking]
 }
 
+############################################
+#  KMS (CMEK) + IAM bindings
+############################################
+
+# Enable KMS API
+resource "google_project_service" "cloudkms" {
+  project            = var.project_id
+  service            = "cloudkms.googleapis.com"
+  disable_on_destroy = false
+}
+
+#Key ring
 resource "google_kms_key_ring" "new_key_ring" {
   name     = var.ring_name
+  project  = var.project_id
   location = var.region
 }
 
+
+# CMEK keys
 resource "google_kms_crypto_key" "vm_cmek" {
-  name       = "vm-cmek"
-  key_ring   = google_kms_key_ring.new_key_ring.id
+  name            = "vm-cmek_v2"
+  key_ring        = google_kms_key_ring.new_key_ring.id
   rotation_period = var.rotation_period
-  lifecycle {
-    prevent_destroy = false
-  }
 }
 
 resource "google_kms_crypto_key" "sql_cmek" {
-  name       = "sql-cmek"
-  key_ring   = google_kms_key_ring.new_key_ring.id
+  name            = "sql-cmek_v2"
+  key_ring        = google_kms_key_ring.new_key_ring.id
   rotation_period = var.rotation_period
-  lifecycle {
-    prevent_destroy = false
-  }
 }
 
 resource "google_kms_crypto_key" "bucket_cmek" {
-  name       = "bucket-cmek"
-  key_ring   = google_kms_key_ring.new_key_ring.id
+  name            = "bucket-cmek_v2"
+  key_ring        = google_kms_key_ring.new_key_ring.id
   rotation_period = var.rotation_period
-  lifecycle {
-    prevent_destroy = false
-  }
 }
 
+# Google-managed service accounts that must be allowed to use the keys
 data "google_storage_project_service_account" "storage_account" {
+  project = var.project_id
 }
 
+# Creates a Google-managed identity for Cloud SQL in your project (needed for CMEK)
 resource "google_project_service_identity" "cloudsql_account" {
   provider = google-beta
-
-  project = var.project_id
-  service = "sqladmin.googleapis.com"
+  project  = var.project_id
+  service  = "sqladmin.googleapis.com"
 }
 
+# Allow these identities to encrypt/decrypt with CMEK keys
 resource "google_kms_crypto_key_iam_binding" "vm_binding" {
   crypto_key_id = google_kms_crypto_key.vm_cmek.id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
-
   members = [
     "serviceAccount:${google_service_account.webapp_service_account.email}",
     "serviceAccount:${data.google_storage_project_service_account.storage_account.email_address}",
-    "serviceAccount:${google_project_service_identity.cloudsql_account.email}"
+    "serviceAccount:${google_project_service_identity.cloudsql_account.email}",
+    "serviceAccount:service-${data.google_project.project.number}@compute-system.iam.gserviceaccount.com",
   ]
+}
+
+data "google_project" "project" {
+  project_id = var.project_id
 }
 
 resource "google_kms_crypto_key_iam_binding" "sql_binding" {
   crypto_key_id = google_kms_crypto_key.sql_cmek.id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
-
   members = [
     "serviceAccount:${google_service_account.webapp_service_account.email}",
     "serviceAccount:${data.google_storage_project_service_account.storage_account.email_address}",
-    "serviceAccount:${google_project_service_identity.cloudsql_account.email}"
+    "serviceAccount:${google_project_service_identity.cloudsql_account.email}",
   ]
 }
 
 resource "google_kms_crypto_key_iam_binding" "bucket_binding" {
   crypto_key_id = google_kms_crypto_key.bucket_cmek.id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
-
   members = [
     "serviceAccount:${google_service_account.webapp_service_account.email}",
     "serviceAccount:${data.google_storage_project_service_account.storage_account.email_address}",
-    "serviceAccount:${google_project_service_identity.cloudsql_account.email}"
+    "serviceAccount:${google_project_service_identity.cloudsql_account.email}",
   ]
 }
 
+
+
+############################################
+#  Cloud SQL + DB + User
+############################################
+
 resource "google_sql_database_instance" "cloudsql_instance_mysql" {
-  name             = var.cloudsql_instance_name
-  database_version = var.cloudsql_database_version
-  region           = var.region
+  name                = var.cloudsql_instance_name
+  project             = var.project_id
+  region              = var.region
+  database_version    = var.cloudsql_database_version
   deletion_protection = false
+
   encryption_key_name = google_kms_crypto_key.sql_cmek.id
+
   settings {
-    tier            = var.cloudsql_tier
+    tier              = var.cloudsql_tier
     availability_type = var.cloudsql_availability_type
-    disk_type       = var.cloudsql_disk_type
-    disk_size       = var.cloudsql_disk_size
+    disk_type         = var.cloudsql_disk_type
+    disk_size         = var.cloudsql_disk_size
 
     backup_configuration {
-      enabled = true
+      enabled            = true
       binary_log_enabled = true
     }
 
@@ -197,15 +225,19 @@ resource "google_sql_database_instance" "cloudsql_instance_mysql" {
       private_network = google_compute_network.vpc_network.self_link
     }
   }
-  depends_on = [google_service_networking_connection.private_vpc_connection, google_kms_crypto_key_iam_binding.sql_binding]
+
+  depends_on = [
+    google_service_networking_connection.private_vpc_connection,
+    google_kms_crypto_key_iam_binding.sql_binding
+  ]
 }
 
 resource "google_sql_database" "webapp_database_mysql" {
   name     = var.webapp_database_name
   instance = google_sql_database_instance.cloudsql_instance_mysql.name
+  project  = var.project_id
 }
 
-# CloudSQL Database User
 resource "random_password" "webapp_user_password" {
   length  = 16
   special = false
@@ -214,52 +246,13 @@ resource "random_password" "webapp_user_password" {
 resource "google_sql_user" "webapp_user_mysql" {
   name     = var.webapp_user_name
   instance = google_sql_database_instance.cloudsql_instance_mysql.name
+  project  = var.project_id
   password = random_password.webapp_user_password.result
 }
 
-# Firewall Rule
-#resource "google_compute_firewall" "allow_app_traffic" {
-#  name    = "allow-app-traffic"
-#  network = google_compute_network.vpc_network.self_link
-#
-#  allow {
-#    protocol = "tcp"
-#    ports    = ["8080"]
-#  }
-#
-#  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
-#  target_tags = ["allow-app-traffic"]
-#  priority      = 900
-#  direction     = "INGRESS"
-#}
-
-resource "google_compute_firewall" "allow_ssh_traffic" {
-  name    = "allow-ssh-traffic"
-  network = google_compute_network.vpc_network.self_link
-
-  allow {
-    protocol = "tcp"
-    ports    = ["22"]
-  }
-
-  source_ranges = ["0.0.0.0/0"]
-  priority      = 900
-  direction     = "INGRESS"
-}
-
-resource "google_compute_firewall" "deny_ssh_traffic" {
-  name    = "deny-all-traffic"
-  network = google_compute_network.vpc_network.self_link
-
-  deny {
-    protocol = "all"
-    ports    = []
-  }
-
-  source_ranges = ["0.0.0.0/0"]
-  priority      = 1100
-  direction     = "INGRESS"
-}
+############################################
+#  Secure bucket + creds.json object
+############################################
 
 resource "google_service_account_key" "publisher_service_account_key" {
   service_account_id = google_service_account.publisher_service_account.name
@@ -267,30 +260,48 @@ resource "google_service_account_key" "publisher_service_account_key" {
 }
 
 resource "google_storage_bucket" "secure_bucket" {
-  name     = "secure-bucket-for-creds"
+  name                        = "secure-bucket-for-creds"
   location                    = var.region
+  project                     = var.project_id
   uniform_bucket_level_access = true
+
   encryption {
     default_kms_key_name = google_kms_crypto_key.bucket_cmek.id
   }
-  depends_on  = [ google_kms_crypto_key_iam_binding.bucket_binding ]
+
+  depends_on = [google_kms_crypto_key_iam_binding.bucket_binding]
 }
 
 resource "google_storage_bucket_object" "creds_file" {
   name   = "creds.json"
   bucket = google_storage_bucket.secure_bucket.name
+
+  # Uses the publisher SA key you already create below
   content = base64decode(google_service_account_key.publisher_service_account_key.private_key)
+
+  depends_on = [google_storage_bucket.secure_bucket]
 }
 
-# Data Source for Latest Custom Image
+resource "google_project_iam_member" "storage_viewer" {
+  project = var.project_id
+  role    = "roles/storage.objectViewer"
+  member  = "serviceAccount:${google_service_account.webapp_service_account.email}"
+}
+
+resource "google_project_service" "compute" {
+  project            = var.project_id
+  service            = "compute.googleapis.com"
+  disable_on_destroy = false
+}
+
 data "google_compute_image" "latest_custom_image" {
   family  = var.image_family
   project = var.custom_image_project_id
 }
 
-# Compute Engine Instance Template
 resource "google_compute_region_instance_template" "webapp_vm_template" {
-  name_prefix = "webapp-vm-template-"
+  name_prefix  = "webapp-vm-template-"
+  project      = var.project_id
   machine_type = var.machine_type
   region       = var.region
 
@@ -300,22 +311,20 @@ resource "google_compute_region_instance_template" "webapp_vm_template" {
     boot         = true
     disk_type    = "pd-balanced"
     disk_size_gb = var.disk
+
     disk_encryption_key {
       kms_key_self_link = google_kms_crypto_key.vm_cmek.id
     }
     source_image_encryption_key {
       kms_key_self_link = google_kms_crypto_key.vm_cmek.id
     }
-
   }
 
   network_interface {
     network    = google_compute_network.vpc_network.self_link
     subnetwork = google_compute_subnetwork.webapp_subnet.self_link
 
-    access_config {
-      // This block is intentionally left empty to assign an ephemeral external IP address.
-    }
+    access_config {} # ephemeral public IP for debugging
   }
 
   metadata = {
@@ -342,8 +351,8 @@ resource "google_compute_region_instance_template" "webapp_vm_template" {
       echo "GCP_PROJECTID=${var.project_id}" >> $ENV_PATH
       echo "TOPIC_NAME=${google_pubsub_topic.verify_email_topic.name}" >> $ENV_PATH
       echo "CREDS_JSON=/opt/webapp/creds.json" >> $ENV_PATH
-      sudo chown csye6225:csye6225 $ENV_PATH
-      sudo chown csye6225:csye6225 /opt/webapp/creds.json
+      sudo chown identityhub:identityhub $ENV_PATH
+      sudo chown identityhub:identityhub /opt/webapp/creds.json
       # Debug: Echo a message to the instance's serial console log
       echo "Startup script has executed."
     else
@@ -358,14 +367,55 @@ resource "google_compute_region_instance_template" "webapp_vm_template" {
     scopes = ["https://www.googleapis.com/auth/cloud-platform"]
   }
 
-  tags = ["webapp-vm-template", "allow-app-traffic", "deny-all-traffic", "allow-shh-traffic", "load-balancer"]
+  tags = ["allow-ssh-traffic", "allow-app-traffic"]
+
+  depends_on = [
+    google_project_service.compute,
+    google_project_iam_member.storage_viewer
+  ]
 }
 
+resource "google_compute_firewall" "allow_ssh_traffic" {
+  name    = "allow-ssh-traffic"
+  project = var.project_id
+  network = google_compute_network.vpc_network.self_link
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+
+  source_ranges = ["0.0.0.0/0"] # later we'll lock this down
+  target_tags   = ["allow-ssh-traffic"]
+  priority      = 900
+  direction     = "INGRESS"
+}
+
+resource "google_compute_firewall" "allow_app_traffic" {
+  name    = "allow-app-traffic"
+  project = var.project_id
+  network = google_compute_network.vpc_network.self_link
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+
+  source_ranges = ["0.0.0.0/0"] # later we'll restrict to LB ranges
+  target_tags   = ["allow-app-traffic"]
+  priority      = 910
+  direction     = "INGRESS"
+}
+
+
 resource "google_compute_region_health_check" "webapp_health_check" {
-  name               = "webapp-health-check"
-  check_interval_sec = 30
-  timeout_sec        = 10
-  healthy_threshold  = 2
+  name    = "webapp-health-check"
+  project = var.project_id
+  region  = var.region
+
+  check_interval_sec  = 30
+  timeout_sec         = 10
+  healthy_threshold   = 2
   unhealthy_threshold = 10
 
   http_health_check {
@@ -374,17 +424,16 @@ resource "google_compute_region_health_check" "webapp_health_check" {
   }
 }
 
+
 resource "google_compute_region_instance_group_manager" "webapp_regional_manager" {
-  name = "webapp-regional-igm"
-  region = var.region
+  name               = "webapp-regional-igm"
+  project            = var.project_id
+  region             = var.region
   base_instance_name = "webapp-vm"
-  #target_size = 1
-  # Autoscaler configuration
+
   version {
     instance_template = google_compute_region_instance_template.webapp_vm_template.self_link
-
   }
-
 
   named_port {
     name = "http"
@@ -396,24 +445,23 @@ resource "google_compute_region_instance_group_manager" "webapp_regional_manager
     initial_delay_sec = 300
   }
 
-  # Specify the distribution policy (zones within the region where instances can be created)
+  # pick 2 zones inside your region
   distribution_policy_zones = [
-    "us-east1-c",
-    "us-east1-b",
-    // Add more zones as needed
+    "${var.region}-a",
+    "${var.region}-b"
   ]
-
 }
 
-# Ensure that the autoscaler targets the regional instance group manager
+
 resource "google_compute_region_autoscaler" "webapp_regional_autoscaler" {
-  name   = "webapp-regional-autoscaler"
-  region = var.region
-  target = google_compute_region_instance_group_manager.webapp_regional_manager.id
+  name    = "webapp-regional-autoscaler"
+  project = var.project_id
+  region  = var.region
+  target  = google_compute_region_instance_group_manager.webapp_regional_manager.id
 
   autoscaling_policy {
-    max_replicas    = var.max_replicas
     min_replicas    = var.min_replicas
+    max_replicas    = var.max_replicas
     cooldown_period = 60
 
     cpu_utilization {
@@ -422,28 +470,59 @@ resource "google_compute_region_autoscaler" "webapp_regional_autoscaler" {
   }
 }
 
+
+resource "google_compute_firewall" "allow_lb_to_app" {
+  name      = "allow-lb-to-webapp-8080"
+  project   = var.project_id
+  network   = google_compute_network.vpc_network.self_link
+  direction = "INGRESS"
+  priority  = 900
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+
+  # Google LB + Health check ranges
+  source_ranges = [
+    "35.191.0.0/16",
+    "130.211.0.0/22"
+  ]
+
+  target_tags = ["webapp"]
+}
+
+
+# ###########################################
+#  HTTPS Load Balancer (NO DNS yet)
+# ###########################################
+
 module "gce-lb-https" {
   source  = "terraform-google-modules/lb-http/google"
-  version = "~> 10.0"
+  version = "~> 12.0"
 
-  name    = "${var.network_prefix}-https-lb"
+  name    = "${var.network_prefix}-https-lb-v2"
   project = var.project_id
+
+  # We’ll do HTTPS only
+  ssl          = true
   http_forward = false
-  // Assuming your instances are tagged properly to be targeted by the load balancer.
-  target_tags = [
-    "${google_compute_region_instance_template.webapp_vm_template.name_prefix}instance",
-    "load-balancer"
-  ]
+
+  # Google-managed SSL cert
+  managed_ssl_certificate_domains = [var.domain_name]
 
   backends = {
     default = {
-      description                     = "Backend that routes to HTTP port 8080"
-      protocol                        = "HTTP"
-      port                            = 8080  // The service port on your instances
-      port_name                       = "http"  // Must match the name of the named port in your Instance Group
-      timeout_sec                     = 10
+      description = "Webapp backend on port 8080"
+      protocol    = "HTTP"
+
+      port      = 8080
+      port_name = "http" # MUST match MIG named_port name
+
+      timeout_sec                     = 30
       connection_draining_timeout_sec = 300
       enable_cdn                      = false
+
       health_check = {
         check_interval_sec  = google_compute_region_health_check.webapp_health_check.check_interval_sec
         healthy_threshold   = google_compute_region_health_check.webapp_health_check.healthy_threshold
@@ -457,6 +536,7 @@ module "gce-lb-https" {
         enable      = true
         sample_rate = 1.0
       }
+
       iap_config = {
         enable = false
       }
@@ -464,30 +544,55 @@ module "gce-lb-https" {
       groups = [
         {
           group = google_compute_region_instance_group_manager.webapp_regional_manager.instance_group
-        },
+        }
       ]
     }
   }
 
-  // Google-managed SSL certificate configuration
-  ssl = true
-  managed_ssl_certificate_domains = ["mukulsaipendem.me"]
-
-  // Configure Firewall Rules to allow health check probes
+  # Auto-create firewall rules for LB health checks to your instances
   firewall_networks = [google_compute_network.vpc_network.name]
   firewall_projects = [var.project_id]
-
 }
 
+
 resource "google_dns_record_set" "a_record_webapp" {
-  name         = var.dns_name
-  type         = var.record_type
-  ttl          = var.ttl
   managed_zone = var.managed_zone
   project      = var.project_id
-  rrdatas      = [module.gce-lb-https.external_ip]
 
-  depends_on = []
+  name    = "mukulsai.com." # MUST match your zone
+  type    = "A"
+  ttl     = 300
+  rrdatas = [module.gce-lb-https.external_ip]
+}
+
+resource "google_project_service" "cloudfunctions" {
+  project            = var.project_id
+  service            = "cloudfunctions.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "cloudbuild" {
+  project            = var.project_id
+  service            = "cloudbuild.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "artifactregistry" {
+  project            = var.project_id
+  service            = "artifactregistry.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "eventarc" {
+  project            = var.project_id
+  service            = "eventarc.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "run" {
+  project            = var.project_id
+  service            = "run.googleapis.com"
+  disable_on_destroy = false
 }
 
 
@@ -503,9 +608,11 @@ resource "google_vpc_access_connector" "vpc_connector" {
   network       = google_compute_network.vpc_network.name
   ip_cidr_range = var.vpc_connector_cidr_range
 
+  min_throughput = 200
+  max_throughput = 300
+
   depends_on = [google_project_service.vpc_access]
 }
-
 
 resource "google_storage_bucket_object" "cloud_zip" {
   name   = var.cloud_zip_name
@@ -542,21 +649,23 @@ resource "google_cloudfunctions2_function" "my_cloud_function_gen2" {
   }
 
   service_config {
-    vpc_connector = google_vpc_access_connector.vpc_connector.id
+    vpc_connector         = google_vpc_access_connector.vpc_connector.id
     service_account_email = google_service_account.cloud_function_service_account.email
     environment_variables = {
-      DB_NAME        = google_sql_database.webapp_database_mysql.name
-      DB_USER        = google_sql_user.webapp_user_mysql.name
-      DB_PASS        = random_password.webapp_user_password.result
-      DB_HOST        = google_sql_database_instance.cloudsql_instance_mysql.private_ip_address
+      DB_NAME         = google_sql_database.webapp_database_mysql.name
+      DB_USER         = google_sql_user.webapp_user_mysql.name
+      DB_PASS         = random_password.webapp_user_password.result
+      DB_HOST         = google_sql_database_instance.cloudsql_instance_mysql.private_ip_address
       MAILGUN_API_KEY = var.mailgun_api_key
-      DOMIAN_NAME    = var.domain_name
-      EXPIRE_MIN     = var.expiring_time
+      DOMAIN_NAME     = var.domain_name
+      EXPIRE_MIN      = var.expiring_time
+      GCP_PROJECT_ID     = var.project_id
+      VERTEX_AI_LOCATION = var.region
     }
   }
 
   event_trigger {
-    event_type = "google.cloud.pubsub.topic.v1.messagePublished"
+    event_type   = "google.cloud.pubsub.topic.v1.messagePublished"
     pubsub_topic = google_pubsub_topic.verify_email_topic.id
   }
 
@@ -566,3 +675,124 @@ resource "google_cloudfunctions2_function" "my_cloud_function_gen2" {
   ]
   location = var.region
 }
+
+# Enable Vertex AI API
+resource "google_project_service" "aiplatform" {
+  project            = var.project_id
+  service            = "aiplatform.googleapis.com"
+  disable_on_destroy = false
+}
+
+# Allow VM service account to call Vertex AI
+resource "google_project_iam_member" "runtime_vertex_ai" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.webapp_service_account.email}"
+}
+
+# Allow Cloud Function service account to call Vertex AI
+resource "google_project_iam_member" "cf_vertex_ai" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.cloud_function_service_account.email}"
+}
+
+############################################
+# AI-Powered Incident Detection
+############################################
+
+# Enable Cloud Scheduler API
+resource "google_project_service" "cloudscheduler" {
+  project            = var.project_id
+  service            = "cloudscheduler.googleapis.com"
+  disable_on_destroy = false
+}
+
+# IAM: Allow Cloud Function SA to read logs
+resource "google_project_iam_member" "cf_logging_viewer" {
+  project = var.project_id
+  role    = "roles/logging.viewer"
+  member  = "serviceAccount:${google_service_account.cloud_function_service_account.email}"
+}
+
+# Upload log analyzer zip to the secure bucket
+resource "google_storage_bucket_object" "log_analyzer_zip" {
+  name   = var.log_analyzer_zip_name
+  bucket = google_storage_bucket.secure_bucket.name
+  source = var.log_analyzer_zip_source
+}
+
+# Log Analyzer Cloud Function (Gen 2, HTTP-triggered)
+resource "google_cloudfunctions2_function" "log_analyzer_function" {
+  name        = "log-analyzer"
+  description = "AI-powered log analysis and incident detection"
+  project     = var.project_id
+  location    = var.region
+
+  build_config {
+    entry_point = "analyze_logs"
+    runtime     = var.runtime
+    source {
+      storage_source {
+        bucket = google_storage_bucket.secure_bucket.name
+        object = google_storage_bucket_object.log_analyzer_zip.name
+      }
+    }
+  }
+
+  service_config {
+    vpc_connector                  = google_vpc_access_connector.vpc_connector.id
+    service_account_email          = google_service_account.cloud_function_service_account.email
+    timeout_seconds                = 120
+    available_memory               = "512Mi"
+    ingress_settings               = "ALLOW_ALL"
+
+    environment_variables = {
+      GCP_PROJECT_ID     = var.project_id
+      VERTEX_AI_LOCATION = var.region
+      MAILGUN_API_KEY    = var.mailgun_api_key
+      DOMAIN_NAME        = var.domain_name
+      ALERT_EMAIL        = var.alert_email
+      LOOKBACK_MINUTES   = var.log_analyzer_lookback_minutes
+    }
+  }
+
+  depends_on = [
+    google_vpc_access_connector.vpc_connector,
+    google_project_iam_member.cf_vertex_ai,
+    google_project_iam_member.cf_logging_viewer
+  ]
+}
+
+# Service account for Cloud Scheduler to invoke the function
+resource "google_cloud_run_v2_service_iam_member" "log_analyzer_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloudfunctions2_function.log_analyzer_function.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.cloud_function_service_account.email}"
+}
+
+# Cloud Scheduler job to trigger the log analyzer every 5 minutes
+resource "google_cloud_scheduler_job" "log_analyzer_scheduler" {
+  name        = "log-analyzer-trigger"
+  description = "Triggers the AI log analyzer every 5 minutes"
+  project     = var.project_id
+  region      = var.region
+  schedule    = var.log_analyzer_schedule
+
+  http_target {
+    uri         = google_cloudfunctions2_function.log_analyzer_function.url
+    http_method = "POST"
+
+    oidc_token {
+      service_account_email = google_service_account.cloud_function_service_account.email
+    }
+  }
+
+  depends_on = [
+    google_project_service.cloudscheduler,
+    google_cloudfunctions2_function.log_analyzer_function
+  ]
+}
+
