@@ -158,13 +158,13 @@ variable "mailgun_api_key" {
 variable "domain_name" {
   description = "The domain name for the A record"
   type        = string
-  default     = "mukulsaipendem.me"
+  default     = "mukulsai.com"
 }
 
 variable "runtime" {
   description = "The runtime for the Cloud Function."
   type        = string
-  default     = "python39"
+  default     = "python312"
 }
 
 variable "entry_point" {
@@ -176,13 +176,13 @@ variable "entry_point" {
 variable "cloud_zip_name" {
   description = "The name of the ZIP file in the Cloud Storage bucket."
   type        = string
-  default     = "serverless-main.zip"
+  default     = "serverless.zip"
 }
 
 variable "cloud_zip_source" {
   description = "Local path to the ZIP file to be uploaded to the Cloud Storage bucket."
   type        = string
-  default     = "C:/Users/pende/Downloads/serverless-main/serverless-main.zip"
+  default     = "C:/Users/Mukul/cloud_project/tf-gcp-infra/serverless.zip"
 }
 
 variable "cf_service_account_id" {
@@ -260,5 +260,35 @@ variable "machine_type" {
 variable "ring_name" {
   description = "key ring name"
   type        = string
+}
+
+variable "alert_email" {
+  description = "Email address to receive incident alerts"
+  type        = string
+  default     = "mukul.pendem@gmail.com"
+}
+
+variable "log_analyzer_schedule" {
+  description = "Cron schedule for the log analyzer"
+  type        = string
+  default     = "*/5 * * * *"
+}
+
+variable "log_analyzer_lookback_minutes" {
+  description = "How many minutes of logs to analyze each run"
+  type        = string
+  default     = "5"
+}
+
+variable "log_analyzer_zip_name" {
+  description = "Name of the log analyzer ZIP in Cloud Storage"
+  type        = string
+  default     = "log-analyzer.zip"
+}
+
+variable "log_analyzer_zip_source" {
+  description = "Local path to the log analyzer ZIP file"
+  type        = string
+  default     = "C:/Users/Mukul/cloud_project/tf-gcp-infra/log-analyzer.zip"
 }
 
